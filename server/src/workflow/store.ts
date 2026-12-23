@@ -33,6 +33,8 @@ export interface StoredWorkflow {
   readonly triggerConfig: Record<string, unknown>;
   readonly condition?: ExpressionNode;
   readonly actions: ExpressionNode[];
+  /** 幂等式自动重试（default false）：上游超时/错误时每 15 秒重试同一事件 */
+  readonly retryOnFailure: boolean;
 }
 
 function safeParse<T>(raw: string | null | undefined, fallback: T): T {
@@ -47,14 +49,14 @@ function safeParse<T>(raw: string | null | undefined, fallback: T): T {
 export function rowToStored(row: WorkflowRow): StoredWorkflow {
   // definition 解析失败必须视为损坏：回落成 {} 会让该工作流「每次触发都成功但什么都不做」，
   // 而截断/半写入正是最常见的损坏形态。
-  let definition: { condition?: ExpressionNode; actions?: ExpressionNode[] };
+  let definition: { condition?: ExpressionNode; actions?: ExpressionNode[]; retryOnFailure?: boolean };
   try {
     const parsed: unknown = row.definition ? JSON.parse(row.definition) : {};
     // 合法 JSON 但不是普通对象（[] / "x" / 123 / null）同样算损坏，否则 actions=[] 仍会 fail-open
     if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
       throw new Error(`definition 必须是 JSON 对象: ${row.id}`);
     }
-    definition = parsed as { condition?: ExpressionNode; actions?: ExpressionNode[] };
+    definition = parsed as { condition?: ExpressionNode; actions?: ExpressionNode[]; retryOnFailure?: boolean };
   } catch (error) {
     throw new Error(`definition 非法: ${row.id} (${(error as Error).message})`);
   }
@@ -83,6 +85,9 @@ export function rowToStored(row: WorkflowRow): StoredWorkflow {
   if (definition.condition !== undefined && definition.condition !== null && (typeof definition.condition !== 'object' || Array.isArray(definition.condition))) {
     throw new Error(`definition.condition 必须是对象: ${row.id}`);
   }
+  if (definition.retryOnFailure !== undefined && typeof definition.retryOnFailure !== 'boolean') {
+    throw new Error(`definition.retryOnFailure 必须是布尔值: ${row.id}`);
+  }
   return {
     id: row.id,
     ownerId: row.owner_id,
@@ -93,6 +98,7 @@ export function rowToStored(row: WorkflowRow): StoredWorkflow {
     // API 契约里 condition:null 表示「清空」，读回时归一化为 undefined，不能判成损坏
     condition: definition.condition ?? undefined,
     actions: definition.actions ?? [],
+    retryOnFailure: definition.retryOnFailure === true,
   };
 }
 
@@ -135,6 +141,7 @@ export function storedToDefinition(stored: StoredWorkflow): WorkflowDefinition {
     trigger,
     condition: stored.condition,
     actions: stored.actions,
+    retryOnFailure: stored.retryOnFailure,
   };
 }
 
@@ -191,6 +198,7 @@ export async function listByOwner(ownerId: number): Promise<StoredWorkflow[]> {
         triggerConfig: {},
         condition: undefined,
         actions: [],
+        retryOnFailure: false,
         corrupted: true,
       } as StoredWorkflow);
     }
@@ -224,6 +232,7 @@ export async function createWorkflow(input: {
   triggerConfig: Record<string, unknown>;
   condition?: ExpressionNode;
   actions: ExpressionNode[];
+  retryOnFailure?: boolean;
 }): Promise<number> {
   const id = await WorkflowOperations.create({
     name: input.name,
@@ -231,7 +240,11 @@ export async function createWorkflow(input: {
     enabled: input.enabled ? 1 : 0,
     trigger_type: input.triggerType,
     trigger_config: JSON.stringify(input.triggerConfig ?? {}),
-    definition: JSON.stringify({ condition: input.condition, actions: input.actions }),
+    definition: JSON.stringify({
+      condition: input.condition,
+      actions: input.actions,
+      retryOnFailure: input.retryOnFailure === true,
+    }),
   });
   invalidateWorkflowCache();
   return id;
@@ -246,6 +259,9 @@ export async function updateWorkflow(
     triggerConfig?: Record<string, unknown>;
     condition?: ExpressionNode;
     actions?: ExpressionNode[];
+    retryOnFailure?: boolean;
+    /** 显式清空 condition：与「省略该字段」区分（API 的 condition:null 语义） */
+    clearCondition?: boolean;
   },
 ): Promise<void> {
   const patch: Parameters<typeof WorkflowOperations.update>[1] = {};
@@ -253,8 +269,28 @@ export async function updateWorkflow(
   if (input.enabled !== undefined) patch.enabled = input.enabled ? 1 : 0;
   if (input.triggerType !== undefined) patch.trigger_type = input.triggerType;
   if (input.triggerConfig !== undefined) patch.trigger_config = JSON.stringify(input.triggerConfig);
-  if (input.condition !== undefined || input.actions !== undefined) {
-    patch.definition = JSON.stringify({ condition: input.condition, actions: input.actions ?? [] });
+  // definition 是整体写回：任一字段变更时，缺失的字段从现有定义补齐，
+  // 避免「只改重试开关」把 condition/actions 清空。
+  if (input.condition !== undefined || input.actions !== undefined || input.retryOnFailure !== undefined || input.clearCondition === true) {
+    // clearCondition 为显式清空（API condition:null）；其余缺失字段从现有定义补齐，
+    // 避免「只改重试开关」把 condition/actions 清空，也避免把 null 又读回旧条件。
+    let condition = input.clearCondition === true ? undefined : input.condition;
+    let actions = input.actions;
+    let retryOnFailure = input.retryOnFailure;
+    if (actions === undefined || retryOnFailure === undefined || (condition === undefined && input.clearCondition !== true)) {
+      const row = await WorkflowOperations.getById(id);
+      const existing = row ? rowToStored(row) : null;
+      if (existing) {
+        if (condition === undefined && input.clearCondition !== true) condition = existing.condition;
+        actions ??= existing.actions;
+        retryOnFailure ??= existing.retryOnFailure;
+      }
+    }
+    patch.definition = JSON.stringify({
+      condition,
+      actions: actions ?? [],
+      retryOnFailure: retryOnFailure === true,
+    });
   }
   await WorkflowOperations.update(id, patch);
   invalidateWorkflowCache();

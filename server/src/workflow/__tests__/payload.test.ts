@@ -26,6 +26,13 @@ function base(overrides: Record<string, unknown> = {}) {
 describe('保存期校验', () => {
   it('合法负载通过', () => {
     expect(validatePayload(base())).toEqual([]);
+    expect(validatePayload(base({ retryOnFailure: true }))).toEqual([]);
+  });
+
+  it('retryOnFailure 必须是布尔值', () => {
+    expect(validatePayload(base({ retryOnFailure: 'true' })).join()).toContain('retryOnFailure 必须是布尔值');
+    expect(validatePayload(base({ retryOnFailure: null })).join()).toContain('retryOnFailure 必须是布尔值');
+    expect(validatePayload(base({ retryOnFailure: false }))).toEqual([]);
   });
 
   it('拒绝非 A/AAAA 触发类型', () => {

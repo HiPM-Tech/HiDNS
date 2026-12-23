@@ -82,3 +82,14 @@ export class ActionNotImplementedError extends Error {
     this.name = 'ActionNotImplementedError';
   }
 }
+
+/**
+ * 动作层的上游错误：显式携带「是否值得重试」。
+ * 厂商凭据失效、记录值非法、记录冲突等永久错误不得被工作流无限重试。
+ */
+export class UpstreamActionError extends Error {
+  constructor(message: string, readonly retryable: boolean) {
+    super(message);
+    this.name = 'UpstreamActionError';
+  }
+}

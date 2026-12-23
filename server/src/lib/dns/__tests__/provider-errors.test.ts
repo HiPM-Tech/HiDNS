@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { describeProviderError } from '../provider-errors';
+import { classifyProviderError, describeProviderError, isRetryableProviderError } from '../provider-errors';
 
 /**
  * 厂商错误的归类。
@@ -55,5 +55,18 @@ describe('describeProviderError', () => {
     const r = describeProviderError(undefined);
     expect(r.msg).toBeTruthy();
     expect(r.hint).toBeTruthy();
+  });
+
+  it('重试分类：永久错误不重试，限流/未知可重试', () => {
+    expect(classifyProviderError('InvalidAccessKeyId.NotFound')).toBe('auth');
+    expect(classifyProviderError('InvalidParameter.RecordValueInvalid')).toBe('value');
+    expect(classifyProviderError('DomainRecordDuplicate')).toBe('conflict');
+    expect(isRetryableProviderError('InvalidAccessKeyId.NotFound')).toBe(false);
+    expect(isRetryableProviderError('InvalidParameter.RecordValueInvalid')).toBe(false);
+    expect(isRetryableProviderError('DomainRecordDuplicate')).toBe(false);
+    expect(isRetryableProviderError('Throttling.User')).toBe(true);
+    expect(isRetryableProviderError('upstream timeout')).toBe(true);
+    expect(isRetryableProviderError('HTTP 503 Service Unavailable')).toBe(true);
+    expect(isRetryableProviderError('SomeUnknownCode')).toBe(false);
   });
 });

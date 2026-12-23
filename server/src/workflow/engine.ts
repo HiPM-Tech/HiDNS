@@ -17,6 +17,57 @@ const RUN_TIMEOUT_MS = 30_000;
 /** 互斥锁硬上界 = 运行超时 × 该倍数（防底层卡死时永久占用） */
 const LOCK_TTL_FACTOR = 4;
 
+/**
+ * 幂等式自动重试的固定间隔：每 15 秒一次，直到成功或被同一工作流的下一次匹配触发取代。
+ * 设计依据：工作流「幂等式」开关（retryOnFailure）；日志限流遵守 root.ai.md §日志相关 9。
+ */
+const RETRY_INTERVAL_MS = 15_000;
+
+/** 重试日志限流：首次与每 10 次记录一次，带累计次数（root.ai.md §日志相关 9） */
+function shouldLogRetry(attempt: number): boolean {
+  return attempt === 1 || attempt % 10 === 0;
+}
+
+/**
+ * 只有「上游超时 / 错误」才值得重试：
+ * - 权限（AuthorizationError）、表达式/配置（ExpressionError）、未实现动作不重试；
+ * - 出站请求只重试 TIMEOUT / FETCH_FAILED，其余拒绝原因属于配置错误；
+ * - 其余动作异常（DNS 提供商写入失败、通知发送失败等）视为上游失败，可重试。
+ */
+export function isRetryableFailure(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const message = error.message;
+  // 执行身份问题属于永久错误：重试不会恢复，反而会每 15 秒写一条失败运行记录
+  if (/工作流缺少创建者|工作流创建者不存在|工作流创建者已停用/.test(message)) return false;
+  switch (error.name) {
+    case 'AuthorizationError':
+    case 'ExpressionError':
+    case 'ActionNotImplementedError':
+      return false;
+    case 'UpstreamActionError':
+      // 动作层已按厂商错误类型判定：凭据/值非法/记录冲突为永久错误
+      return (error as { retryable?: boolean }).retryable !== false;
+    case 'OutboundRejectedError': {
+      const code = (error as { code?: string }).code;
+      return code === 'TIMEOUT' || code === 'FETCH_FAILED';
+    }
+    default:
+      break;
+  }
+  // 未包装的上游错误（读接口/通知等）：按常见永久错误文案兜底，其余视为可重试
+  if (/forbidden|unauthorized|invalidaccesskeyid|signature|accessdenied|notauthorized|权限不足|无权访问|鉴权/i.test(message)) return false;
+  if (/recordvalueinvalid|记录的值不正确|invalid content|记录值非法|invalidparameter|already exists|domainrecordduplicate|记录已存在|not found|不存在/i.test(message)) return false;
+  return true;
+}
+
+interface RetryState {
+  readonly event: AnyDomainEvent;
+  /** 即将执行的重试序号（首次重试为 1） */
+  readonly attempt: number;
+  readonly generation: number;
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
 export interface RecordChangedTrigger {
   readonly type: 'record.changed';
   readonly recordTypes: ReadonlyArray<'A' | 'AAAA'>;
@@ -55,6 +106,12 @@ export interface WorkflowDefinition {
   readonly trigger: WorkflowTrigger;
   readonly condition?: ExpressionNode;
   readonly actions: ExpressionNode[];
+  /**
+   * 幂等式自动重试（默认 false）：上游超时/错误导致运行失败时，
+   * 每 15 秒以**同一事件**重跑，直到成功或被同一工作流的下一次匹配触发取代。
+   * 重试会重新执行全部动作，只有幂等动作才安全。
+   */
+  readonly retryOnFailure?: boolean;
 }
 
 export type RunStatus = 'success' | 'failed' | 'skipped';
@@ -72,6 +129,8 @@ export interface RunRecord {
   readonly depth?: number;
   /** 逐步执行记录（设计 §3.6）：动作、状态、耗时、脱敏后的实参、错误 */
   readonly steps?: WorkflowRunStep[];
+  /** 失败是否属于可重试的上游超时/错误（仅内部调度用，不落库） */
+  readonly retryable?: boolean;
 }
 
 export interface EngineDeps {
@@ -82,6 +141,8 @@ export interface EngineDeps {
   getWorkflowById?(id: string): Promise<WorkflowDefinition | null>;
   /** 单次运行硬超时（毫秒）；默认 30s，测试可注入 */
   runTimeoutMs?: number;
+  /** 失败自动重试间隔（毫秒）；默认 15s，测试可注入 */
+  retryIntervalMs?: number;
   /** 租户边界：工作流 owner 是否有权访问该事件域名 */
   canAccessDomain?(workflow: WorkflowDefinition, domain: { id: number; name: string }): Promise<boolean>;
   onRun?(record: RunRecord): Promise<void> | void;
@@ -101,6 +162,10 @@ export class WorkflowEngine {
   private unsubscribe: (() => void) | null = null;
   /** 同一工作流+同一目标不允许并发执行；value 为本次持有的 token，防旧 worker 删新锁 */
   private readonly inFlight = new Map<string, string>();
+  /** 每个工作流最多一条等待中的重试链（新触发会取消并取代旧链） */
+  private readonly retries = new Map<string, RetryState>();
+  /** 取消代次：取消后旧定时器/旧回调不得继续续约 */
+  private readonly retryGenerations = new Map<string, number>();
 
   constructor(
     private readonly deps: EngineDeps,
@@ -120,6 +185,175 @@ export class WorkflowEngine {
   stop(): void {
     this.unsubscribe?.();
     this.unsubscribe = null;
+    for (const [workflowId, state] of this.retries) {
+      if (state.timer) clearTimeout(state.timer);
+      this.retryGenerations.set(workflowId, (this.retryGenerations.get(workflowId) ?? 0) + 1);
+    }
+    this.retries.clear();
+    this.retryGenerations.clear();
+  }
+
+  /** 取消该工作流等待中的重试（新触发、停用/删除、引擎停止） */
+  cancelRetry(workflowId: string): void {
+    const state = this.retries.get(workflowId);
+    if (state?.timer) clearTimeout(state.timer);
+    if (state) this.retries.delete(workflowId);
+    this.retryGenerations.set(workflowId, (this.retryGenerations.get(workflowId) ?? 0) + 1);
+  }
+
+  private targetKey(event: AnyDomainEvent): string {
+    const domainKey = String(event.domain.id || event.domain.name);
+    return event.type === 'record.changed' ? `${domainKey}:${event.record.id}` : domainKey;
+  }
+
+  private flightKeyFor(workflowId: string, event: AnyDomainEvent): string {
+    return `${workflowId}:${this.targetKey(event)}`;
+  }
+
+  /**
+   * 安排一次重试：同一工作流只保留一条重试链。
+   * 新的失败/新周期会覆盖旧定时器；取消通过 retryGenerations 让旧回调失效。
+   */
+  private scheduleRetry(workflowId: string, event: AnyDomainEvent, attempt: number): void {
+    const interval = this.deps.retryIntervalMs ?? RETRY_INTERVAL_MS;
+    this.cancelRetry(workflowId);
+    const generation = this.retryGenerations.get(workflowId) ?? 0;
+    const timer = setTimeout(() => {
+      void this.runRetry(workflowId, generation, attempt).catch((error) => {
+        if (shouldLogRetry(attempt)) {
+          log.error('workflow retry task failed', {
+            workflowId,
+            attempt,
+            error: (error as Error)?.message,
+          });
+        }
+      });
+    }, interval);
+    timer.unref?.();
+    this.retries.set(workflowId, { event, attempt, generation, timer });
+    if (shouldLogRetry(attempt)) {
+      log.warn('workflow retry scheduled', {
+        workflowId,
+        attempt,
+        delayMs: interval,
+        domainId: event.domain.id,
+        domainName: event.domain.name,
+      });
+    }
+  }
+
+  private async runRetry(workflowId: string, generation: number, attempt: number): Promise<void> {
+    const state = this.retries.get(workflowId);
+    if (!state || state.generation !== generation || state.timer === null) return;
+    state.timer = null;
+    this.retries.delete(workflowId);
+    if ((this.retryGenerations.get(workflowId) ?? 0) !== generation) return;
+
+    let workflow: WorkflowDefinition | null;
+    try {
+      workflow = this.deps.getWorkflowById
+        ? await this.deps.getWorkflowById(workflowId)
+        : (await this.deps.listWorkflows()).find((item) => item.id === workflowId) ?? null;
+    } catch (error) {
+      if (shouldLogRetry(attempt)) {
+        log.error('workflow retry reload failed', {
+          workflowId,
+          attempt,
+          error: (error as Error).message,
+        });
+      }
+      if ((this.retryGenerations.get(workflowId) ?? 0) !== generation) return;
+      this.scheduleRetry(workflowId, state.event, attempt + 1);
+      return;
+    }
+
+    if (!workflow || !workflow.enabled || !workflow.retryOnFailure) {
+      log.info('workflow retry stopped', {
+        workflowId,
+        attempt,
+        reason: !workflow ? 'missing' : !workflow.enabled ? 'disabled' : 'option-off',
+      });
+      return;
+    }
+    // 触发条件可能已被修改：旧事件不再匹配就停止，不能拿旧事件继续跑新规则
+    if (!this.matches(workflow, state.event)) {
+      log.info('workflow retry stopped', { workflowId, attempt, reason: 'trigger-changed' });
+      return;
+    }
+    if ((this.retryGenerations.get(workflowId) ?? 0) !== generation) return;
+
+    if (this.deps.canAccessDomain) {
+      let allowed: boolean;
+      try {
+        allowed = await this.deps.canAccessDomain(workflow, state.event.domain);
+      } catch (error) {
+        if (shouldLogRetry(attempt)) {
+          log.error('workflow retry access check failed', {
+            workflowId,
+            attempt,
+            error: (error as Error).message,
+          });
+        }
+        if ((this.retryGenerations.get(workflowId) ?? 0) !== generation) return;
+        this.scheduleRetry(workflowId, state.event, attempt + 1);
+        return;
+      }
+      if (!allowed) {
+        log.warn('workflow retry stopped: no domain access', {
+          workflowId,
+          attempt,
+          domainId: state.event.domain.id,
+          domainName: state.event.domain.name,
+        });
+        return;
+      }
+    }
+    if ((this.retryGenerations.get(workflowId) ?? 0) !== generation) return;
+
+    const flightKey = this.flightKeyFor(workflow.id, state.event);
+    if (this.inFlight.has(flightKey)) {
+      // 上一次底层执行尚未真正结束（运行超时后动作仍在跑），或新事件正在执行：
+      // 不能放锁重入，过一个间隔再试。
+      if (shouldLogRetry(attempt)) {
+        log.warn('workflow retry postponed: in-flight', { workflowId, attempt, flightKey });
+      }
+      this.scheduleRetry(workflowId, state.event, attempt + 1);
+      return;
+    }
+
+    const flightToken = newTraceId();
+    this.inFlight.set(flightKey, flightToken);
+    let record: RunRecord;
+    try {
+      record = await this.executeOne(workflow, state.event, 'event', undefined, flightKey, flightToken, attempt);
+    } catch (error) {
+      if (shouldLogRetry(attempt)) {
+        log.error('workflow retry run failed', {
+          workflowId,
+          attempt,
+          error: (error as Error).message,
+        });
+      }
+      if ((this.retryGenerations.get(workflowId) ?? 0) !== generation) return;
+      this.scheduleRetry(workflowId, state.event, attempt + 1);
+      return;
+    }
+    await this.report([record]);
+
+    if ((this.retryGenerations.get(workflowId) ?? 0) !== generation) return;
+    if (record.status === 'success') {
+      log.info('workflow retry succeeded', { workflowId, attempt, traceId: record.traceId });
+      return;
+    }
+    if (record.status === 'skipped') {
+      log.info('workflow retry stopped: skipped', { workflowId, attempt, error: record.error });
+      return;
+    }
+    if (record.retryable === false) {
+      log.warn('workflow retry stopped: non-retryable', { workflowId, attempt, error: record.error });
+      return;
+    }
+    this.scheduleRetry(workflowId, state.event, attempt + 1);
   }
 
   private matches(workflow: WorkflowDefinition, event: AnyDomainEvent): boolean {
@@ -164,6 +398,7 @@ export class WorkflowEngine {
     cachedPrincipal?: Principal,
     flightKey?: string,
     flightToken?: string,
+    retryAttempt?: number,
   ): Promise<RunRecord> {
     const now = this.deps.now ?? Date.now;
     const controller = new AbortController();
@@ -171,7 +406,7 @@ export class WorkflowEngine {
     let timer: ReturnType<typeof setTimeout> | undefined;
 
     const runStartedAt = new Date(now()).toISOString();
-    const worker = this.runWorkflow(workflow, event, trigger, controller.signal, cachedPrincipal);
+    const worker = this.runWorkflow(workflow, event, trigger, controller.signal, cachedPrincipal, retryAttempt);
     // 互斥锁只在**底层工作真正结束**后释放：超时只是提前返回结果，
     // 底层 dispatch 可能仍在跑（动作层未消费 signal），此时放锁会导致重复写入。
     if (flightKey) {
@@ -207,6 +442,7 @@ export class WorkflowEngine {
           error: `运行超时（>${this.deps.runTimeoutMs ?? RUN_TIMEOUT_MS}ms）`,
           event,
           depth,
+          retryable: true,
         });
       }, this.deps.runTimeoutMs ?? RUN_TIMEOUT_MS);
     });
@@ -226,6 +462,7 @@ export class WorkflowEngine {
     trigger: 'event' | 'manual',
     signal: AbortSignal,
     cachedPrincipal?: Principal,
+    retryAttempt?: number,
   ): Promise<RunRecord> {
     const now = this.deps.now ?? Date.now;
     const traceId = event.traceId;
@@ -314,7 +551,15 @@ export class WorkflowEngine {
       };
     } catch (error) {
       const message = (error as Error).message;
-      log.warn('workflow run failed', { workflowId: workflow.id, error: message });
+      const retryable = isRetryableFailure(error);
+      // 重试路径每 15 秒一次：只在首次与每 10 次记录，避免日志刷屏（root.ai.md §日志相关 9）
+      if (!retryAttempt || shouldLogRetry(retryAttempt) || !retryable) {
+        log.warn('workflow run failed', {
+          workflowId: workflow.id,
+          error: message,
+          ...(retryAttempt ? { attempt: retryAttempt } : {}),
+        });
+      }
       return {
         workflowId: workflow.id,
         traceId,
@@ -324,6 +569,7 @@ export class WorkflowEngine {
         error: message,
         event,
         steps,
+        retryable,
       };
     }
   }
@@ -379,9 +625,7 @@ export class WorkflowEngine {
 
       // 并发保护：只对**同一工作流 + 同一目标域名（+ 同一记录）**的重入跳过。
       // 键里必须带域名：否则 ns.changed 一批多个域名时只有第一个能执行，其余被静默丢弃。
-      const domainKey = String(event.domain.id || event.domain.name);
-      const target = event.type === 'record.changed' ? `${domainKey}:${event.record.id}` : domainKey;
-      const flightKey = `${workflow.id}:${target}`;
+      const flightKey = this.flightKeyFor(workflow.id, event);
 
       // 执行身份在**取锁之前**解析：解析卡死时不得把锁永久占住
       let principal = principalCache.get(workflow.ownerId ?? 0);
@@ -393,6 +637,7 @@ export class WorkflowEngine {
         } catch (error) {
           // 解析失败只影响这一个工作流：否则整批运行记录丢失且后续工作流不再评估
           const nowIso = new Date((this.deps.now ?? Date.now)()).toISOString();
+          const retryable = isRetryableFailure(error);
           records.push({
             workflowId: workflow.id,
             traceId: event.traceId,
@@ -401,7 +646,12 @@ export class WorkflowEngine {
             finishedAt: nowIso,
             error: (error as Error).message,
             event,
+            retryable,
           });
+          // 与动作失败保持一致：可重试的身份解析失败也进入重试链
+          if (workflow.retryOnFailure === true && retryable) {
+            this.scheduleRetry(workflow.id, event, 1);
+          }
           continue;
         }
       }
@@ -420,10 +670,19 @@ export class WorkflowEngine {
         continue;
       }
 
+      // 只有**确实要执行**的新触发才取代等待中的重试：
+      // 无权访问、执行身份解析失败、同目标并发跳过都不能悄悄丢掉重试链。
+      this.cancelRetry(workflow.id);
+
       const flightToken = newTraceId();
       this.inFlight.set(flightKey, flightToken);
       // 锁由 executeOne 在底层工作真正结束后释放（带 token 校验）
-      records.push(await this.executeOne(workflow, event, 'event', principal, flightKey, flightToken));
+      const record = await this.executeOne(workflow, event, 'event', principal, flightKey, flightToken);
+      records.push(record);
+      // 幂等式自动重试：仅事件触发、仅上游超时/错误失败；首次重试在 15 秒后
+      if (workflow.retryOnFailure === true && record.status === 'failed' && record.retryable !== false) {
+        this.scheduleRetry(workflow.id, event, 1);
+      }
     }
 
     await this.report(records);
@@ -442,10 +701,9 @@ export class WorkflowEngine {
       : (await this.deps.listWorkflows()).find((item) => item.id === workflowId) ?? null;
     if (!workflow) return null;
 
-    const manualDomainKey = String(event.domain.id || event.domain.name);
-    const manualTarget =
-      event.type === 'record.changed' ? `${manualDomainKey}:${event.record.id}` : manualDomainKey;
-    const flightKey = `${workflow.id}:${manualTarget}`;
+    // 手动运行是显式操作：取消等待中的自动重试，避免旧事件稍后再跑一遍
+    this.cancelRetry(workflow.id);
+    const flightKey = this.flightKeyFor(workflow.id, event);
     if (this.inFlight.has(flightKey)) {
       // 并发冲突不是「不存在」：返回可区分的记录，由路由映射成 409
       const nowIso = new Date((this.deps.now ?? Date.now)()).toISOString();

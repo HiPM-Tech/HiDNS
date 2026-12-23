@@ -245,6 +245,11 @@ export function stopWorkflowModule(): void {
   engine = null;
 }
 
+/** 工作流被修改/停用/删除时，取消该工作流等待中的自动重试 */
+export function cancelWorkflowRetry(workflowId: number): void {
+  engine?.cancelRetry(String(workflowId));
+}
+
 export function isWorkflowModuleRunning(): boolean {
   return engine !== null;
 }

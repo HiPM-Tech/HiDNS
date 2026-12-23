@@ -26,6 +26,13 @@ vi.mock('../../service/dns-provider-service', () => ({
   DnsProviderService: { getAdapter: vi.fn(), getAdapterByAccount: vi.fn() },
 }));
 
+vi.mock('../../workflow', () => ({
+  InvalidSyntheticEventError: class InvalidSyntheticEventError extends Error {},
+  WorkflowNotRunningError: class WorkflowNotRunningError extends Error {},
+  cancelWorkflowRetry: vi.fn(),
+  getOutboundAllowlist: vi.fn(() => []),
+  runWorkflowManually: vi.fn(),
+}));
 vi.mock('../../workflow/store', () => ({
   WorkflowStoreError: class WorkflowStoreError extends Error {},
   createWorkflow: vi.fn(),

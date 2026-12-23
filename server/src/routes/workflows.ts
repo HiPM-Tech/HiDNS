@@ -5,6 +5,7 @@ import { createLimiter } from '../middleware/rateLimit';
 import {
   InvalidSyntheticEventError,
   WorkflowNotRunningError,
+  cancelWorkflowRetry,
   getOutboundAllowlist,
   runWorkflowManually,
 } from '../workflow';
@@ -97,6 +98,7 @@ router.post('/', authMiddleware, adminOnly, requireJwtAuth('workflows'), asyncHa
     triggerConfig: (payload.triggerConfig as Record<string, unknown>) ?? {},
     condition: normalized.condition as ExpressionNode | undefined,
     actions: payload.actions as ExpressionNode[],
+    retryOnFailure: payload.retryOnFailure === true,
   });
   log.info('workflow created', { id });
   sendSuccess(res, { id });
@@ -394,6 +396,7 @@ router.put('/:id', authMiddleware, adminOnly, requireJwtAuth('workflows'), async
   // axios 会丢弃值为 undefined 的键，因此「清空条件」只能靠显式 null 或省略键区分：
   // 省略 = 保留旧值；显式给 null/undefined 键 = 清空。
   const hasCondition = Object.prototype.hasOwnProperty.call(req.body ?? {}, 'condition');
+  const hasRetryOnFailure = Object.prototype.hasOwnProperty.call(req.body ?? {}, 'retryOnFailure');
   const merged: WorkflowPayload = {
     name: payload.name ?? existing.name,
     enabled: payload.enabled,
@@ -401,6 +404,7 @@ router.put('/:id', authMiddleware, adminOnly, requireJwtAuth('workflows'), async
     triggerConfig: payload.triggerConfig ?? existing.triggerConfig,
     condition: hasCondition ? (payload.condition ?? undefined) : existing.condition,
     actions: payload.actions ?? existing.actions,
+    retryOnFailure: hasRetryOnFailure ? payload.retryOnFailure : existing.retryOnFailure,
   };
   const problems = validatePayload(merged);
   if (problems.length) {
@@ -416,7 +420,12 @@ router.put('/:id', authMiddleware, adminOnly, requireJwtAuth('workflows'), async
     triggerConfig: merged.triggerConfig as Record<string, unknown>,
     condition: merged.condition as ExpressionNode | undefined,
     actions: merged.actions as ExpressionNode[],
+    retryOnFailure: merged.retryOnFailure as boolean | undefined,
+    // condition:null 是「清空」语义，必须在 store 层与「省略该键」区分开
+    clearCondition: hasCondition && merged.condition === undefined,
   });
+  // 配置变更后旧事件的重试不再可信：取消等待中的重试，等下一次触发重新开始
+  cancelWorkflowRetry(id);
   sendSuccess(res);
 }));
 
@@ -434,6 +443,7 @@ router.delete('/:id', authMiddleware, adminOnly, requireJwtAuth('workflows'), as
     return;
   }
   await removeWorkflow(id);
+  cancelWorkflowRetry(id);
   sendSuccess(res);
 }));
 

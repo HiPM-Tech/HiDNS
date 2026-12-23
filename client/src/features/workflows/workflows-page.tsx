@@ -39,6 +39,11 @@ export function WorkflowsPage() {
     mutationFn: ({ id, enabled }: { id: number; enabled: boolean }) => workflowsApi.update(id, { enabled }),
     onSuccess: invalidate,
   });
+  const toggleRetry = useMutation({
+    mutationFn: ({ id, retryOnFailure }: { id: number; retryOnFailure: boolean }) =>
+      workflowsApi.update(id, { retryOnFailure }),
+    onSuccess: invalidate,
+  });
   const test = useMutation({ mutationFn: (id: number) => workflowsApi.test(id) });
   const remove = useMutation({ mutationFn: (id: number) => workflowsApi.remove(id), onSuccess: invalidate });
 
@@ -110,16 +115,17 @@ export function WorkflowsPage() {
                   <TableHead>触发器</TableHead>
                   <TableHead>动作</TableHead>
                   <TableHead>启用</TableHead>
+                  <TableHead>幂等式重试</TableHead>
                   <TableHead className="text-right">操作</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
                 {workflows.isLoading ? (
                   Array.from({ length: 4 }, (_, index) => (
-                    <TableRow key={index}><TableCell colSpan={5}><Skeleton className="h-6 w-full" /></TableCell></TableRow>
+                    <TableRow key={index}><TableCell colSpan={6}><Skeleton className="h-6 w-full" /></TableCell></TableRow>
                   ))
                 ) : rows.length === 0 ? (
-                  <TableEmpty colSpan={5}>还没有工作流</TableEmpty>
+                  <TableEmpty colSpan={6}>还没有工作流</TableEmpty>
                 ) : rows.map((row) => (
                   <TableRow key={row.id}>
                     <TableCell>
@@ -150,6 +156,14 @@ export function WorkflowsPage() {
                         aria-label={'启用 ' + row.name}
                         disabled={row.corrupted}
                         onCheckedChange={(checked) => { void toggle.mutateAsync({ id: row.id, enabled: checked }); }}
+                      />
+                    </TableCell>
+                    <TableCell>
+                      <Switch
+                        checked={Boolean(row.retryOnFailure)}
+                        aria-label={'幂等式自动重试 ' + row.name}
+                        disabled={row.corrupted}
+                        onCheckedChange={(checked) => { void toggleRetry.mutateAsync({ id: row.id, retryOnFailure: checked }); }}
                       />
                     </TableCell>
                     <TableCell className="text-right">
@@ -233,6 +247,7 @@ function WorkflowEditorDialog({ mode, row, onClose, onError, onSaved }: {
 }) {
   const [name, setName] = useState(row?.name ?? '');
   const [enabled, setEnabled] = useState(row?.enabled ?? true);
+  const [retryOnFailure, setRetryOnFailure] = useState(row?.retryOnFailure ?? false);
   const [triggerType, setTriggerType] = useState(row?.triggerType ?? '');
   const [triggerConfig, setTriggerConfig] = useState(JSON.stringify(row?.triggerConfig ?? {}, null, 2));
   const [condition, setCondition] = useState(row?.condition ? JSON.stringify(row.condition, null, 2) : '');
@@ -295,6 +310,7 @@ function WorkflowEditorDialog({ mode, row, onClose, onError, onSaved }: {
       triggerConfig: parsedConfig,
       condition: parsedCondition.node,
       actions: parsedActions,
+      retryOnFailure,
     };
     try {
       if (mode === 'create') await workflowsApi.create(payload);
@@ -337,6 +353,21 @@ function WorkflowEditorDialog({ mode, row, onClose, onError, onSaved }: {
             <div className="flex items-center justify-between gap-3 rounded-md border border-border px-3 py-2 sm:col-span-2">
               <span className="text-sm">启用</span>
               <Switch checked={enabled} onCheckedChange={setEnabled} aria-label="启用工作流" />
+            </div>
+            <div className="flex items-start justify-between gap-3 rounded-md border border-border px-3 py-2 sm:col-span-2">
+              <div className="space-y-0.5">
+                <Label htmlFor="wf-retry-on-failure" className="text-sm font-normal">幂等式自动重试</Label>
+                <p className="text-xs text-muted-foreground">
+                  上游超时或错误时，每 15 秒以同一事件重试，直到成功；该工作流下一次匹配触发会取代等待中的重试。
+                  重试会重新执行全部动作，仅对幂等动作安全。
+                </p>
+              </div>
+              <Switch
+                id="wf-retry-on-failure"
+                checked={retryOnFailure}
+                onCheckedChange={setRetryOnFailure}
+                aria-label="幂等式自动重试"
+              />
             </div>
           </div>
 

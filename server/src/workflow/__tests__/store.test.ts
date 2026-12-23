@@ -31,6 +31,21 @@ describe('工作流持久化映射', () => {
     expect(stored.enabled).toBe(true);
     expect(stored.triggerConfig.recordTypes).toEqual(['A']);
     expect(stored.actions).toHaveLength(1);
+    expect(stored.retryOnFailure).toBe(false);
+  });
+
+  it('definition.retryOnFailure 映射到引擎定义（缺省 false）', () => {
+    const enabled = rowToStored(
+      row({ definition: JSON.stringify({ actions: [], retryOnFailure: true }) }),
+    );
+    expect(enabled.retryOnFailure).toBe(true);
+    expect(storedToDefinition(enabled).retryOnFailure).toBe(true);
+  });
+
+  it('definition.retryOnFailure 非布尔值视为损坏数据', () => {
+    expect(() => rowToStored(row({ definition: JSON.stringify({ retryOnFailure: 'true' }) }))).toThrowError(
+      /definition\.retryOnFailure 必须是布尔值/,
+    );
   });
 
   it('存储对象 → 引擎定义', () => {

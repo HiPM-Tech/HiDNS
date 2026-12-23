@@ -54,6 +54,41 @@ describe('WorkflowsPage', () => {
     expect((screen.getByRole('button', { name: '编辑 损坏行' }) as HTMLButtonElement).disabled).toBe(true);
   });
 
+  it('列表可直接勾选幂等式重试', async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.workflowsApi.list).mockResolvedValue(rows as never);
+    vi.mocked(api.workflowsApi.update).mockResolvedValue(undefined as never);
+    renderPage();
+
+    const retry = await screen.findByRole('switch', { name: '幂等式自动重试 证书到期通知' });
+    await user.click(retry);
+    await waitFor(() =>
+      expect(api.workflowsApi.update).toHaveBeenCalledWith(1, { retryOnFailure: true }),
+    );
+  });
+
+  it('编辑时打开幂等式自动重试并随保存提交', async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.workflowsApi.list).mockResolvedValue(rows as never);
+    vi.mocked(api.workflowsApi.update).mockResolvedValue(undefined as never);
+    renderPage();
+
+    const edit = await screen.findByRole('button', { name: '编辑 证书到期通知' });
+    await user.click(edit);
+
+    const retry = screen.getByRole('switch', { name: '幂等式自动重试' });
+    expect((retry as HTMLButtonElement).getAttribute('aria-checked')).toBe('false');
+    await user.click(retry);
+    await user.click(screen.getByRole('button', { name: '保存' }));
+
+    await waitFor(() =>
+      expect(api.workflowsApi.update).toHaveBeenCalledWith(
+        1,
+        expect.objectContaining({ retryOnFailure: true }),
+      ),
+    );
+  });
+
   it('检查动作配置并显示问题列表', async () => {
     const user = userEvent.setup();
     vi.mocked(api.workflowsApi.list).mockResolvedValue(rows as never);

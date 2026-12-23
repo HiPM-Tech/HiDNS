@@ -1,5 +1,6 @@
 import type { ActionDeclaration, BrandedActionHandler } from '../types';
-import { defineAction } from '../types';
+import { defineAction, UpstreamActionError } from '../types';
+import { isRetryableProviderError } from '../../../lib/dns/provider-errors';
 import type { ActionContext } from '../../auth';
 import { AuthorizationError } from '../../auth';
 import {
@@ -113,7 +114,10 @@ export const dnsRecordHandlers: Record<string, BrandedActionHandler> = {
     const value = requireString(args, 'value');
     // 线路不指定（undefined）→ 由适配器决定默认线路；硬编码 '0' 会把华为云等真实线路 ID 的提供商打挂
     const recordId = await adapter.addDomainRecord(name, type, value, undefined, optionalPositiveNumber(args.ttl, 600));
-    if (!recordId) throw new Error('创建记录失败');
+    if (!recordId) {
+      const raw = adapter.getError();
+      throw new UpstreamActionError(`创建记录失败${raw ? `：${raw}` : ''}`, isRetryableProviderError(raw));
+    }
     publish(ctx, domain, 'created', { id: recordId, name, type, value });
     return { recordId };
   }),
@@ -137,7 +141,10 @@ export const dnsRecordHandlers: Record<string, BrandedActionHandler> = {
       previous.Weight,
       previous.Remark,
     );
-    if (!ok) throw new Error('更新记录失败');
+    if (!ok) {
+      const raw = adapter.getError();
+      throw new UpstreamActionError(`更新记录失败${raw ? `：${raw}` : ''}`, isRetryableProviderError(raw));
+    }
     publish(ctx, domain, 'updated', { id: recordId, name: previous.Name, type: previous.Type, value, oldValue: previous.Value });
     return { recordId, value };
   }),
@@ -149,7 +156,10 @@ export const dnsRecordHandlers: Record<string, BrandedActionHandler> = {
     // 删除事件需要记录类型；读不到就跳过发布而不是伪造
     const previous = await adapter.getDomainRecordInfo(recordId).catch(() => null);
     const ok = await adapter.deleteDomainRecord(recordId);
-    if (!ok) throw new Error('删除记录失败');
+    if (!ok) {
+      const raw = adapter.getError();
+      throw new UpstreamActionError(`删除记录失败${raw ? `：${raw}` : ''}`, isRetryableProviderError(raw));
+    }
     if (previous) {
       publish(ctx, domain, 'deleted', {
         id: recordId,
@@ -169,7 +179,10 @@ export const dnsRecordHandlers: Record<string, BrandedActionHandler> = {
     const recordId = requireString(args, 'recordId');
     const previous = await adapter.getDomainRecordInfo(recordId).catch(() => null);
     const ok = await adapter.setDomainRecordStatus(recordId, status);
-    if (!ok) throw new Error('修改记录状态失败');
+    if (!ok) {
+      const raw = adapter.getError();
+      throw new UpstreamActionError(`修改记录状态失败${raw ? `：${raw}` : ''}`, isRetryableProviderError(raw));
+    }
     if (previous) {
       publish(ctx, domain, 'status_changed', {
         id: recordId,

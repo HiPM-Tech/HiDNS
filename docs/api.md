@@ -1006,6 +1006,7 @@ WebSocket 事件：`resource:snapshot`，每 10 秒推送一次当前资源快�
 {
   "name": "同步回源",
   "enabled": true,
+  "retryOnFailure": true,
   "triggerType": "record.changed",
   "triggerConfig": { "recordTypes": ["A"] },
   "condition": {
@@ -1028,6 +1029,7 @@ WebSocket 事件：`resource:snapshot`，每 10 秒推送一次当前资源快�
 ```
 
 - `triggerConfig`：`record.changed` → `recordTypes`；`domain.changed` → `fields`；`ns.changed` → `statuses`；`whois.expiring` → `withinDays`。
+- `retryOnFailure`：布尔值，默认 `false`。开启后，运行因**上游超时或错误**失败时，会以 **15 秒**间隔使用**同一触发事件**重试，直到成功；同一工作流的**下一次匹配触发**会取代等待中的重试。重试会重新执行全部动作，仅对幂等动作安全；手动运行不自动重试，并会取消等待中的重试。PUT 时省略该键 = 保留旧值。
 - **`condition` 语义（重要）**：
   - **省略该键** → 保留原条件（PUT）；创建时等价于「无条件」。
   - **显式 `null`** → **清空条件**（PUT 生效；创建时同样视为无条件）。

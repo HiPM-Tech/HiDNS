@@ -62,17 +62,14 @@ function genericValueHint(ctx: ProviderErrorContext): string {
 }
 
 /**
- * 根据厂商原始错误归类。匹配不上时返回 unknown，并保留原始错误文本。
+ * 纯分类（不写日志），供工作流重试决策复用。
+ * 与 describeProviderError 的分类口径保持一致：value/conflict/auth 属于永久错误，
+ * rate/unknown 才可能通过重试恢复。
  */
-export function describeProviderError(raw: string | undefined, ctx: ProviderErrorContext = {}): ProviderErrorHint {
+export function classifyProviderError(raw: string | undefined): ProviderErrorHint['kind'] {
   const text = (raw ?? '').trim();
   const lower = text.toLowerCase();
-
-  if (!text) {
-    return { msg: '厂商未返回具体原因', hint: '请重试；若持续失败请查看服务端日志', kind: 'unknown' };
-  }
-
-  // 值不合法
+  if (!text) return 'unknown';
   if (
     lower.includes('recordvalueinvalid')
     || lower.includes('记录的值不正确')
@@ -81,27 +78,59 @@ export function describeProviderError(raw: string | undefined, ctx: ProviderErro
     || lower.includes('81044')
     || lower.includes('记录值非法')
   ) {
-    return { msg: '记录值被厂商拒绝', hint: genericValueHint(ctx), kind: 'value' };
+    return 'value';
   }
-
-  // 重复
   if (
     lower.includes('domainrecordduplicate')
     || lower.includes('already exists')
     || lower.includes('81057')
     || lower.includes('记录已存在')
   ) {
-    return { msg: '同名同类型的记录已存在', hint: '请先修改或删除已有记录，厂商不允许完全重复的记录', kind: 'conflict' };
+    return 'conflict';
   }
-
-  // 权限 / 凭据
   if (lower.includes('forbidden') || lower.includes('unauthorized') || lower.includes('invalidaccesskeyid') || lower.includes('signature')) {
-    return { msg: '厂商拒绝了这些凭据', hint: '请检查该账号的 AccessKey / Token 是否有效、是否有该域名的解析权限', kind: 'auth' };
+    return 'auth';
+  }
+  if (lower.includes('throttl') || lower.includes('ratelimit') || lower.includes('too many requests') || lower.includes('qps')) {
+    return 'rate';
+  }
+  return 'unknown';
+}
+
+/** 上游错误是否值得重试：限流与明确的网络/超时/5xx 才重试；值/冲突/凭据/未知永久错误不重试。 */
+export function isRetryableProviderError(raw: string | undefined): boolean {
+  const kind = classifyProviderError(raw);
+  if (kind === 'rate') return true;
+  if (kind !== 'unknown') return false;
+  return /timeout|timed out|etimedout|econnreset|econnrefused|enotfound|eai_again|socket hang up|network|fetch failed|service\s*unavailable|internal\s*error|temporar|try again|too many|qps|\b5\d\d\b|稍后|超时/i.test(raw ?? '');
+}
+
+/**
+ * 根据厂商原始错误归类。匹配不上时返回 unknown，并保留原始错误文本。
+ */
+export function describeProviderError(raw: string | undefined, ctx: ProviderErrorContext = {}): ProviderErrorHint {
+  const text = (raw ?? '').trim();
+
+  if (!text) {
+    return { msg: '厂商未返回具体原因', hint: '请重试；若持续失败请查看服务端日志', kind: 'unknown' };
   }
 
-  // 限流
-  if (lower.includes('throttl') || lower.includes('ratelimit') || lower.includes('too many requests') || lower.includes('qps')) {
-    return { msg: '触发了厂商的调用频率限制', hint: '稍后重试；批量操作建议降低并发', kind: 'rate' };
+  const kind = classifyProviderError(text);
+
+  if (kind === 'value') {
+    return { msg: '记录值被厂商拒绝', hint: genericValueHint(ctx), kind };
+  }
+
+  if (kind === 'conflict') {
+    return { msg: '同名同类型的记录已存在', hint: '请先修改或删除已有记录，厂商不允许完全重复的记录', kind };
+  }
+
+  if (kind === 'auth') {
+    return { msg: '厂商拒绝了这些凭据', hint: '请检查该账号的 AccessKey / Token 是否有效、是否有该域名的解析权限', kind };
+  }
+
+  if (kind === 'rate') {
+    return { msg: '触发了厂商的调用频率限制', hint: '稍后重试；批量操作建议降低并发', kind };
   }
 
   // 厂商原文常带 RequestId、内部端点、鉴权失败细节。这是面向普通用户的披露面，

@@ -14,6 +14,8 @@ export interface WorkflowRow {
   triggerConfig?: Record<string, unknown>;
   condition?: WorkflowDslNode | null;
   actions?: WorkflowDslNode[];
+  /** 幂等式自动重试：上游超时/错误时每 15 秒重试同一事件，直到成功或被新触发取代 */
+  retryOnFailure?: boolean;
   corrupted?: boolean;
 }
 
@@ -34,6 +36,8 @@ export interface WorkflowPayload {
   triggerConfig?: Record<string, unknown>;
   condition?: WorkflowDslNode | null;
   actions: WorkflowDslNode[];
+  /** 幂等式自动重试（PUT 省略 = 保留旧值） */
+  retryOnFailure?: boolean;
 }
 
 /** 动作参数声明：与后端 server/src/workflow/actions/types.ts 的 ActionParam 对齐 */

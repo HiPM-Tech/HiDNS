@@ -29,6 +29,8 @@ export interface WorkflowPayload {
   triggerConfig?: unknown;
   condition?: unknown;
   actions?: unknown;
+  /** 幂等式自动重试（布尔）：上游超时/错误时每 15 秒重试同一事件直到成功 */
+  retryOnFailure?: unknown;
 }
 
 export function validatePayload(payload: WorkflowPayload): string[] {
@@ -40,6 +42,9 @@ export function validatePayload(payload: WorkflowPayload): string[] {
   // 顶层类型校验：字符串 "false" 曾被当成 true 落库
   if (payload.enabled !== undefined && typeof payload.enabled !== 'boolean') {
     problems.push('enabled 必须是布尔值');
+  }
+  if (payload.retryOnFailure !== undefined && typeof payload.retryOnFailure !== 'boolean') {
+    problems.push('retryOnFailure 必须是布尔值');
   }
   if (payload.triggerConfig !== undefined) {
     const cfg = payload.triggerConfig;
